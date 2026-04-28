@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hf-to-modal"
+version = "0.1.0"
+description = "Paste a HuggingFace link, get a live interactive demo on Modal."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Shivam Singh" }]
+keywords = ["huggingface", "modal", "deployment", "llm", "cli", "ml"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "claude-agent-sdk>=0.1.0",
+    "huggingface-hub>=0.24.0",
+    "modal>=0.73.0",
+    "click>=8.1.0",
+    "anyio>=4.0.0",
+    "rich>=13.0.0",
+    "pyfiglet>=1.0.0",
+    "httpx>=0.26.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Shivam909058/hf-to-modal"
+Repository = "https://github.com/Shivam909058/hf-to-modal"
+Issues = "https://github.com/Shivam909058/hf-to-modal/issues"
+
+[project.scripts]
+hf-to-modal = "hfmodal.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["hfmodal*"]
+
+[tool.setuptools.package-data]
+hfmodal = ["templates/*.html"]

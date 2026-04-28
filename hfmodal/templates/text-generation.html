@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{{MODEL_NAME}} · chat</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0d10; --panel:#14181d; --border:#262b33; --fg:#e7ecf3; --muted:#7c8694; --accent:#7c5cff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:16px 20px; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:12px; }
+  header h1 { margin:0; font-size:15px; font-weight:600; }
+  header .meta { color:var(--muted); font-size:12px; }
+  main { display:grid; grid-template-rows:1fr auto; height:calc(100vh - 53px); max-width:880px; margin:0 auto; }
+  #log { padding:20px; overflow-y:auto; }
+  .msg { margin-bottom:16px; }
+  .msg .role { color:var(--muted); font-size:12px; margin-bottom:4px; }
+  .msg .body { white-space:pre-wrap; }
+  .msg.user .body { color:#cde3ff; }
+  form { display:flex; gap:8px; padding:16px 20px; border-top:1px solid var(--border); background:var(--panel); }
+  textarea { flex:1; resize:none; min-height:44px; max-height:160px; padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--fg); font:inherit; }
+  button { padding:10px 18px; border-radius:8px; border:0; background:var(--accent); color:white; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  details { padding:8px 20px; border-top:1px solid var(--border); color:var(--muted); font-size:12px; }
+  .params { display:flex; gap:16px; flex-wrap:wrap; padding:8px 0; }
+  .params label { display:flex; align-items:center; gap:6px; }
+  .params input { width:80px; padding:4px 8px; background:var(--bg); border:1px solid var(--border); color:var(--fg); border-radius:4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>{{MODEL_NAME}}</h1>
+  <span class="meta">{{MODEL_DESCRIPTION}}</span>
+  <span id="status" style="margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);">
+    <span id="dot" style="width:8px;height:8px;border-radius:50%;background:#888"></span>
+    <span id="statusLabel">checking…</span>
+  </span>
+</header>
+<main>
+  <div id="log"></div>
+  <form id="form">
+    <textarea id="input" placeholder="Send a message…" required></textarea>
+    <button id="send" type="submit">Send</button>
+  </form>
+</main>
+<details>
+  <summary>Parameters</summary>
+  <div class="params">
+    <label>max_tokens <input id="max_tokens" type="number" value="{{DEFAULT_MAX_TOKENS}}" min="1" max="4096" /></label>
+    <label>temperature <input id="temperature" type="number" value="{{DEFAULT_TEMPERATURE}}" min="0" max="2" step="0.05" /></label>
+    <label>top_p <input id="top_p" type="number" value="0.95" min="0" max="1" step="0.05" /></label>
+  </div>
+  <div>Backend: <code id="ep"></code></div>
+</details>
+<script>
+  const ENDPOINT = "{{ENDPOINT_URL}}";
+  document.getElementById("ep").textContent = ENDPOINT;
+  const log = document.getElementById("log");
+  const form = document.getElementById("form");
+  const input = document.getElementById("input");
+  const send = document.getElementById("send");
+
+  function bubble(role, text) {
+    const el = document.createElement("div");
+    el.className = "msg " + role;
+    el.innerHTML = `<div class="role">${role}</div><div class="body"></div>`;
+    el.querySelector(".body").textContent = text;
+    log.appendChild(el);
+    log.scrollTop = log.scrollHeight;
+    return el.querySelector(".body");
+  }
+
+  // Tracks whether the first request has completed — used to show a friendlier
+  // "warming up" message during cold start, which on Modal can be 30-120s.
+  let warmedUp = false;
+
+  // Best-effort health probe so the user sees a live indicator instead of guessing.
+  // The backend is supposed to expose GET /health → {"status":"ok", ...}. If it
+  // doesn't (older backends), we silently fall back to the gray dot.
+  function pollHealth() {
+    const base = ENDPOINT.replace(/\/+$/, "");
+    const healthUrl = base + "/health";
+    fetch(healthUrl, { method: "GET" })
+      .then(r => r.ok ? r.json().catch(() => ({})) : null)
+      .then(data => {
+        const dot = document.getElementById("dot");
+        const lbl = document.getElementById("statusLabel");
+        if (data) { dot.style.background = "#3ddad7"; lbl.textContent = "ready"; }
+        else      { dot.style.background = "#ffb347"; lbl.textContent = "warming up"; }
+      })
+      .catch(() => {
+        document.getElementById("dot").style.background = "#888";
+        document.getElementById("statusLabel").textContent = "unreachable";
+      });
+  }
+  pollHealth();
+  setInterval(pollHealth, 30000);
+
+  // Backend may accept different request-shape conventions. Try the primary, and
+  // if it 4xx's because of a body-shape issue, retry with a fallback shape before
+  // surfacing the error to the user.
+  async function fetchWithFallbacks(prompt, maxT, temp, topP) {
+    const shapes = [
+      { prompt, messages: [{ role: "user", content: prompt }],
+        max_tokens: maxT, max_new_tokens: maxT, temperature: temp, top_p: topP },
+      // OpenAI-compat fallback (in case the backend is a vLLM proxy expecting this exactly)
+      { messages: [{ role: "user", content: prompt }], max_tokens: maxT, temperature: temp, top_p: topP },
+      // Bare prompt (some HF pipelines)
+      { inputs: prompt, parameters: { max_new_tokens: maxT, temperature: temp, top_p: topP } },
+    ];
+    let lastError = null;
+    for (const body of shapes) {
+      try {
+        const r = await fetch(ENDPOINT, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (r.ok || r.status >= 500) return r; // 5xx is the backend's problem; show it
+        lastError = `HTTP ${r.status}`;
+      } catch (e) {
+        lastError = e.message;
+      }
+    }
+    throw new Error(lastError || "all request shapes failed");
+  }
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const prompt = input.value.trim();
+    if (!prompt) return;
+    bubble("user", prompt);
+    input.value = "";
+    send.disabled = true;
+    const initialMsg = warmedUp ? "…" : "Warming up the GPU (first request only, can take up to 2 min)…";
+    const out = bubble("assistant", initialMsg);
+    const maxT = +document.getElementById("max_tokens").value;
+    const temp = +document.getElementById("temperature").value;
+    const topP = +document.getElementById("top_p").value;
+    try {
+      const res = await fetchWithFallbacks(prompt, maxT, temp, topP);
+      warmedUp = true;
+      if (res.headers.get("content-type")?.includes("text/event-stream")) {
+        out.textContent = "";
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const lines = buf.split("\n");
+          buf = lines.pop();
+          for (const line of lines) {
+            if (line.startsWith("data:")) out.textContent += line.slice(5).trim() + "";
+          }
+          log.scrollTop = log.scrollHeight;
+        }
+      } else {
+        const data = await res.json();
+        // Backend may signal "this model is out of scope for this auto-deployer"
+        // — render that as a clear info message instead of raw JSON.
+        if (data && data.error === "out_of_scope") {
+          const link = data.see ? ` See: ${data.see}` : "";
+          const hint = data.hint ? `\n\n${data.hint}` : "";
+          out.textContent =
+            `This model can't be auto-deployed by hf-to-modal. ` +
+            `Reason: ${data.reason || "unsupported architecture"}.${link}${hint}`;
+          return;
+        }
+        // Accept all the common shapes — our backend returns `text`, but vLLM
+        // proxy / transformers / OpenAI-style all differ.
+        const extracted =
+          data.text ??
+          data.output ??
+          data.response ??
+          data.generated_text ??
+          data.choices?.[0]?.message?.content ??
+          data.choices?.[0]?.text ??
+          (Array.isArray(data) && data[0]?.generated_text) ??
+          null;
+        if (data && data.error && extracted == null) {
+          out.textContent = `Model error: ${data.error}` +
+            (data.type ? ` (${data.type})` : "");
+          return;
+        }
+        out.textContent = extracted ?? JSON.stringify(data);
+      }
+    } catch (err) {
+      out.textContent = "Error: " + err.message + "\n\nIf this is the first request after a long pause, the GPU may be cold-starting. Try again in 30s.";
+    } finally {
+      send.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>

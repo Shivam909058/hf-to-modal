@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{{MODEL_NAME}}</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0d10; --panel:#14181d; --border:#262b33; --fg:#e7ecf3; --muted:#7c8694; --accent:#7c5cff; --good:#3ddad7; --warm:#ffb347; --bad:#888; }
+  body { margin:0; font:14px/1.5 ui-sans-serif,system-ui,sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:16px 20px; border-bottom:1px solid var(--border); }
+  main { max-width:780px; margin:0 auto; padding:24px; }
+  textarea { width:100%; min-height:140px; padding:12px; background:var(--panel); border:1px solid var(--border); border-radius:8px; color:var(--fg); font:ui-monospace,SFMono-Regular,Menlo,monospace; resize:vertical; }
+  button { margin-top:12px; padding:10px 20px; border:0; border-radius:8px; background:var(--accent); color:white; font-weight:600; cursor:pointer; }
+  pre { white-space:pre-wrap; background:var(--panel); padding:12px; border:1px solid var(--border); border-radius:8px; min-height:80px; }
+  .meta { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<header style="display:flex;align-items:center;gap:12px">
+  <h1 style="margin:0;font-size:15px;">{{MODEL_NAME}}</h1>
+  <span class="meta">{{MODEL_DESCRIPTION}}</span>
+  <span style="margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);">
+    <span id="dot" style="width:8px;height:8px;border-radius:50%;background:var(--bad);transition:background .2s"></span>
+    <span id="statusLabel">checking…</span>
+  </span>
+</header>
+<main>
+  <p class="meta">Send raw JSON to the model endpoint.</p>
+  <textarea id="body">{{DEFAULT_BODY}}</textarea>
+  <button id="go">Send</button>
+  <h3>Response</h3>
+  <pre id="out">—</pre>
+</main>
+<script>
+  const ENDPOINT = "{{ENDPOINT_URL}}";
+
+  function pollHealth() {
+    const base = ENDPOINT.replace(/\/+$/, "");
+    fetch(base + "/health", { method: "GET" })
+      .then(r => r.ok ? r.json().catch(() => ({})) : null)
+      .then(data => {
+        const dot = document.getElementById("dot");
+        const lbl = document.getElementById("statusLabel");
+        if (data && data.out_of_scope) { dot.style.background = "var(--warm)"; lbl.textContent = "out of scope"; }
+        else if (data) { dot.style.background = "var(--good)"; lbl.textContent = "ready"; }
+        else { dot.style.background = "var(--warm)"; lbl.textContent = "warming up"; }
+      })
+      .catch(() => {
+        document.getElementById("dot").style.background = "var(--bad)";
+        document.getElementById("statusLabel").textContent = "unreachable";
+      });
+  }
+  pollHealth();
+  setInterval(pollHealth, 30000);
+
+  let warmedUp = false;
+  document.getElementById("go").addEventListener("click", async () => {
+    const body = document.getElementById("body").value;
+    document.getElementById("out").textContent = warmedUp ? "Loading…" : "Warming up the GPU (first request only, up to 2 min)…";
+    try {
+      const res = await fetch(ENDPOINT, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+      warmedUp = true;
+      const text = await res.text();
+      try { document.getElementById("out").textContent = JSON.stringify(JSON.parse(text), null, 2); }
+      catch { document.getElementById("out").textContent = text; }
+    } catch (err) { document.getElementById("out").textContent = "Error: " + err.message + "\n\nIf this is your first request, the GPU may be cold-starting. Try again in 30s."; }
+  });
+</script>
+</body>
+</html>

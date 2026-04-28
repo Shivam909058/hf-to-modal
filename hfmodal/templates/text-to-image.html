@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{{MODEL_NAME}} · text → image</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0d10; --panel:#14181d; --border:#262b33; --fg:#e7ecf3; --muted:#7c8694; --accent:#7c5cff; --good:#3ddad7; --warm:#ffb347; --bad:#888; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:16px 20px; border-bottom:1px solid var(--border); }
+  header h1 { margin:0; font-size:15px; font-weight:600; }
+  header .meta { color:var(--muted); font-size:12px; }
+  main { max-width:1100px; margin:0 auto; padding:20px; display:grid; grid-template-columns:340px 1fr; gap:24px; }
+  .panel { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  textarea, input[type=number], select { width:100%; padding:8px 10px; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--fg); font:inherit; }
+  textarea { resize:vertical; min-height:90px; }
+  button { width:100%; margin-top:12px; padding:10px; border:0; border-radius:8px; background:var(--accent); color:white; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .gallery { display:grid; gap:12px; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); }
+  .gallery img { width:100%; border-radius:8px; border:1px solid var(--border); display:block; }
+  .empty { color:var(--muted); padding:40px; text-align:center; border:1px dashed var(--border); border-radius:10px; }
+</style>
+</head>
+<body>
+<header style="display:flex;align-items:center;gap:12px">
+  <h1>{{MODEL_NAME}}</h1>
+  <span class="meta">{{MODEL_DESCRIPTION}}</span>
+  <span style="margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);">
+    <span id="dot" style="width:8px;height:8px;border-radius:50%;background:var(--bad);transition:background .2s"></span>
+    <span id="statusLabel">checking…</span>
+  </span>
+</header>
+<main>
+  <div class="panel">
+    <label>Prompt</label>
+    <textarea id="prompt" placeholder="A photo of an astronaut riding a horse">{{DEFAULT_PROMPT}}</textarea>
+    <label>Negative prompt</label>
+    <textarea id="negative" placeholder="blurry, low quality"></textarea>
+    <label>Steps</label>
+    <input id="steps" type="number" value="{{DEFAULT_STEPS}}" min="1" max="100" />
+    <label>Guidance scale</label>
+    <input id="guidance" type="number" step="0.1" value="{{DEFAULT_GUIDANCE}}" />
+    <label>Seed</label>
+    <input id="seed" type="number" value="-1" />
+    <button id="go">Generate</button>
+  </div>
+  <div>
+    <div id="out" class="gallery"><div class="empty">Generate an image to get started.</div></div>
+  </div>
+</main>
+<script>
+  const ENDPOINT = "{{ENDPOINT_URL}}";
+  const out = document.getElementById("out");
+  const go = document.getElementById("go");
+  let warmedUp = false;
+
+  function pollHealth() {
+    const base = ENDPOINT.replace(/\/+$/, "");
+    fetch(base + "/health", { method: "GET" })
+      .then(r => r.ok ? r.json().catch(() => ({})) : null)
+      .then(data => {
+        const dot = document.getElementById("dot");
+        const lbl = document.getElementById("statusLabel");
+        if (data && data.out_of_scope) {
+          dot.style.background = "var(--warm)"; lbl.textContent = "out of scope";
+          go.disabled = true; go.textContent = "(model not request/response)";
+        } else if (data) {
+          dot.style.background = "var(--good)"; lbl.textContent = "ready";
+        } else {
+          dot.style.background = "var(--warm)"; lbl.textContent = "warming up";
+        }
+      })
+      .catch(() => {
+        document.getElementById("dot").style.background = "var(--bad)";
+        document.getElementById("statusLabel").textContent = "unreachable";
+      });
+  }
+  pollHealth();
+  setInterval(pollHealth, 30000);
+
+  async function fetchWithFallbacks(payload) {
+    const shapes = [
+      payload,
+      { ...payload, steps: payload.num_inference_steps, cfg: payload.guidance_scale },
+      { inputs: payload.prompt, parameters: { num_inference_steps: payload.num_inference_steps, guidance_scale: payload.guidance_scale, negative_prompt: payload.negative_prompt, seed: payload.seed } },
+    ];
+    let last = null;
+    for (const body of shapes) {
+      try {
+        const r = await fetch(ENDPOINT, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        if (r.ok || r.status >= 500) return r;
+        last = "HTTP " + r.status;
+      } catch (e) { last = e.message; }
+    }
+    throw new Error(last || "all request shapes failed");
+  }
+  go.addEventListener("click", async () => {
+    go.disabled = true;
+    const msg = warmedUp ? "Generating…" : "Warming up the GPU (first request only, up to 2 min)…";
+    out.innerHTML = '<div class="empty">' + msg + '</div>';
+    try {
+      const res = await fetchWithFallbacks({
+        prompt: document.getElementById("prompt").value,
+        negative_prompt: document.getElementById("negative").value || null,
+        num_inference_steps: +document.getElementById("steps").value,
+        guidance_scale: +document.getElementById("guidance").value,
+        seed: +document.getElementById("seed").value,
+      });
+      warmedUp = true;
+      const ctype = res.headers.get("content-type") || "";
+      if (!ctype.includes("json")) {
+        out.innerHTML = '<div class="empty">Backend returned non-JSON (' + ctype + ').</div>';
+        return;
+      }
+      const data = await res.json();
+      if (data && data.error === "out_of_scope") {
+        out.innerHTML = '<div class="empty">Out of scope: ' + (data.reason || "") +
+          (data.see ? '<br><a href="' + data.see + '" target="_blank" style="color:var(--accent)">' + data.see + '</a>' : '') + '</div>';
+        return;
+      }
+      if (data && data.error) {
+        out.innerHTML = '<div class="empty">Model error: ' + data.error + '</div>';
+        return;
+      }
+      const imgs = data.images || (data.image_b64 ? [data.image_b64] : []);
+      if (!imgs.length) {
+        out.innerHTML = '<div class="empty">No image returned. Response: ' + JSON.stringify(data).slice(0,200) + '</div>';
+      } else {
+        out.innerHTML = "";
+        for (const b64 of imgs) {
+          const img = document.createElement("img");
+          img.src = b64.startsWith("data:") ? b64 : "data:image/png;base64," + b64;
+          out.appendChild(img);
+        }
+      }
+    } catch (err) {
+      out.innerHTML = '<div class="empty">Error: ' + err.message +
+        '<br><br>If this is your first request, the GPU may be cold-starting. Try again in 30s.</div>';
+    } finally {
+      go.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>

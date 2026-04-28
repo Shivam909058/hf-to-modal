@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{{MODEL_NAME}} · audio → audio</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0d10; --panel:#14181d; --border:#262b33; --fg:#e7ecf3; --muted:#7c8694; --accent:#7c5cff; --good:#3ddad7; --warm:#ffb347; --bad:#888; }
+  body { margin:0; font:14px/1.5 ui-sans-serif,system-ui,sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:16px 20px; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:12px; }
+  header h1 { margin:0; font-size:15px; font-weight:600; }
+  header .meta { color:var(--muted); font-size:12px; }
+  header .status { margin-left:auto; display:flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); }
+  header .status .dot { width:8px; height:8px; border-radius:50%; background:var(--bad); }
+  main { max-width:760px; margin:0 auto; padding:24px; }
+  .panel { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:16px; }
+  .label { font-size:12px; color:var(--muted); margin-bottom:8px; }
+  .row { display:flex; gap:8px; align-items:center; }
+  button { padding:10px 18px; border:0; border-radius:8px; background:var(--accent); color:white; font-weight:600; cursor:pointer; }
+  button.secondary { background:transparent; border:1px solid var(--border); color:var(--fg); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  audio { width:100%; margin-top:8px; }
+  input[type=file] { color:var(--fg); }
+  textarea, input[type=text] { width:100%; padding:8px 10px; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--fg); font:inherit; }
+  textarea { min-height:60px; resize:vertical; }
+  .empty { color:var(--muted); padding:20px; text-align:center; border:1px dashed var(--border); border-radius:8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>{{MODEL_NAME}}</h1>
+  <span class="meta">{{MODEL_DESCRIPTION}}</span>
+  <span class="status">
+    <span id="dot" class="dot"></span>
+    <span id="statusLabel">checking…</span>
+  </span>
+</header>
+<main>
+  <div class="panel">
+    <div class="label">Input audio — record or upload</div>
+    <div class="row">
+      <button id="rec">● Record</button>
+      <button id="stop" class="secondary" disabled>Stop</button>
+      <span id="rectime" class="meta"></span>
+    </div>
+    <audio id="recplay" controls hidden></audio>
+    <div class="row" style="margin-top:12px">
+      <input id="file" type="file" accept="audio/*" />
+    </div>
+  </div>
+
+  <div class="panel" id="paramsPanel" hidden>
+    <div class="label">Optional prompt / persona</div>
+    <textarea id="textPrompt" placeholder="(some audio-to-audio models accept a text or persona prompt — leave empty if not needed)">{{DEFAULT_PROMPT}}</textarea>
+  </div>
+
+  <button id="go" disabled>Process</button>
+
+  <h3 style="margin-top:24px">Output audio</h3>
+  <div id="outWrap">
+    <div id="empty" class="empty">Output will appear here.</div>
+  </div>
+  <div id="errorMsg" class="empty" hidden></div>
+</main>
+<script>
+  const ENDPOINT = "{{ENDPOINT_URL}}";
+  let blob = null;
+  let mediaRecorder = null;
+  let chunks = [];
+  let timer = null;
+  let t0 = 0;
+  let warmedUp = false;
+
+  const rec = document.getElementById("rec");
+  const stop = document.getElementById("stop");
+  const recplay = document.getElementById("recplay");
+  const rectime = document.getElementById("rectime");
+  const file = document.getElementById("file");
+  const go = document.getElementById("go");
+  const outWrap = document.getElementById("outWrap");
+  const empty = document.getElementById("empty");
+  const errBox = document.getElementById("errorMsg");
+  const paramsPanel = document.getElementById("paramsPanel");
+
+  function pollHealth() {
+    const base = ENDPOINT.replace(/\/+$/, "");
+    fetch(base + "/health", { method: "GET" })
+      .then(r => r.ok ? r.json().catch(() => ({})) : null)
+      .then(data => {
+        const dot = document.getElementById("dot");
+        const lbl = document.getElementById("statusLabel");
+        if (data && data.out_of_scope) {
+          dot.style.background = "var(--warm)";
+          lbl.textContent = "out of scope";
+          go.disabled = true;
+          go.textContent = "(model not request/response)";
+          outWrap.innerHTML = '<div class="empty">' +
+            'This model can\'t be served as a single request/response. ' +
+            (data.reason ? '<br><br>Reason: ' + data.reason : '') +
+            (data.see ? '<br><br><a href="' + data.see + '" target="_blank" style="color:var(--accent)">' + data.see + '</a>' : '') +
+            '</div>';
+        } else if (data) {
+          dot.style.background = "var(--good)";
+          lbl.textContent = "ready";
+          if (data.accepts_text_prompt) paramsPanel.hidden = false;
+        } else {
+          dot.style.background = "var(--warm)";
+          lbl.textContent = "warming up";
+        }
+      })
+      .catch(() => {
+        document.getElementById("dot").style.background = "var(--bad)";
+        document.getElementById("statusLabel").textContent = "unreachable";
+      });
+  }
+  pollHealth();
+  setInterval(pollHealth, 30000);
+
+  rec.addEventListener("click", async () => {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    mediaRecorder = new MediaRecorder(stream);
+    chunks = [];
+    mediaRecorder.ondataavailable = (e) => chunks.push(e.data);
+    mediaRecorder.onstop = () => {
+      blob = new Blob(chunks, { type: mediaRecorder.mimeType || "audio/webm" });
+      recplay.src = URL.createObjectURL(blob);
+      recplay.hidden = false;
+      go.disabled = false;
+      stream.getTracks().forEach((t) => t.stop());
+    };
+    mediaRecorder.start();
+    t0 = Date.now();
+    timer = setInterval(() => { rectime.textContent = ((Date.now()-t0)/1000).toFixed(1)+"s"; }, 100);
+    rec.disabled = true; stop.disabled = false;
+  });
+  stop.addEventListener("click", () => {
+    mediaRecorder.stop();
+    clearInterval(timer);
+    rec.disabled = false; stop.disabled = true;
+  });
+  file.addEventListener("change", () => {
+    blob = file.files[0];
+    if (blob) go.disabled = false;
+  });
+
+  go.addEventListener("click", async () => {
+    if (!blob) return;
+    go.disabled = true;
+    errBox.hidden = true;
+    outWrap.innerHTML = '<div class="empty">' +
+      (warmedUp ? "Processing audio…" : "Warming up the GPU (first request only, up to 2 min)…") +
+      '</div>';
+
+    const buf = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    const b64 = btoa(bin);
+
+    const body = {
+      audio_b64: b64,
+      audio: b64,
+      mime: blob.type || "audio/webm",
+      prompt: document.getElementById("textPrompt").value || "",
+    };
+    try {
+      const res = await fetch(ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      warmedUp = true;
+      const data = await res.json();
+      if (data && data.error === "out_of_scope") {
+        outWrap.innerHTML = '<div class="empty">' +
+          'This model can\'t be auto-deployed as request/response. Reason: ' +
+          (data.reason || "unsupported") +
+          (data.see ? '<br><a href="' + data.see + '" target="_blank" style="color:var(--accent)">' + data.see + '</a>' : '') +
+          '</div>';
+        return;
+      }
+      if (data && data.error) {
+        outWrap.innerHTML = '';
+        errBox.hidden = false;
+        errBox.textContent = "Model error: " + data.error + (data.type ? " (" + data.type + ")" : "");
+        return;
+      }
+      const audioB64 = data.audio_b64 || data.audio || data.output_audio;
+      if (!audioB64) {
+        outWrap.innerHTML = '<div class="empty">No audio in response. Got: ' + JSON.stringify(data).slice(0,200) + '</div>';
+        return;
+      }
+      const fmt = data.format || data.mime || "wav";
+      const url = audioB64.startsWith("data:") ? audioB64 : "data:audio/" + fmt + ";base64," + audioB64;
+      outWrap.innerHTML = '<audio controls src="' + url + '"></audio>' +
+        (data.text ? '<div class="meta" style="margin-top:8px">' + data.text + '</div>' : '');
+    } catch (e) {
+      outWrap.innerHTML = '<div class="empty">Error: ' + e.message + '\n\nIf this is the first request, the GPU may be cold-starting. Try again in 30s.</div>';
+    } finally {
+      go.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>

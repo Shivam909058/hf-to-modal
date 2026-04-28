@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{{MODEL_NAME}} · ASR</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0d10; --panel:#14181d; --border:#262b33; --fg:#e7ecf3; --muted:#7c8694; --accent:#7c5cff; --good:#3ddad7; --warm:#ffb347; --bad:#888; }
+  body { margin:0; font:14px/1.5 ui-sans-serif,system-ui,sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:16px 20px; border-bottom:1px solid var(--border); }
+  header h1 { margin:0; font-size:15px; }
+  main { max-width:680px; margin:0 auto; padding:24px; }
+  .panel { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:16px; }
+  button { padding:10px 20px; border:0; border-radius:8px; background:var(--accent); color:white; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  button.secondary { background:transparent; border:1px solid var(--border); color:var(--fg); }
+  pre { white-space:pre-wrap; background:var(--bg); padding:12px; border:1px solid var(--border); border-radius:8px; min-height:80px; }
+  input[type=file] { color:var(--fg); }
+  .row { display:flex; gap:8px; align-items:center; }
+  .meta { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<header style="display:flex;align-items:center;gap:12px">
+  <h1>{{MODEL_NAME}}</h1>
+  <span class="meta">{{MODEL_DESCRIPTION}}</span>
+  <span style="margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);">
+    <span id="dot" style="width:8px;height:8px;border-radius:50%;background:var(--bad);transition:background .2s"></span>
+    <span id="statusLabel">checking…</span>
+  </span>
+</header>
+<main>
+  <div class="panel">
+    <div class="row">
+      <button id="rec">● Record</button>
+      <button id="stop" class="secondary" disabled>Stop</button>
+      <span id="rectime" class="meta"></span>
+    </div>
+    <audio id="recplay" controls hidden style="margin-top:12px;width:100%"></audio>
+  </div>
+  <div class="panel">
+    <label class="meta">…or upload a file</label>
+    <input id="file" type="file" accept="audio/*" />
+  </div>
+  <button id="go" disabled>Transcribe</button>
+  <h3>Transcription</h3>
+  <pre id="out">—</pre>
+</main>
+<script>
+  const ENDPOINT = "{{ENDPOINT_URL}}";
+  let blob = null;
+  let mediaRecorder = null;
+  let chunks = [];
+  let timer = null;
+  let t0 = 0;
+
+  function pollHealth() {
+    const base = ENDPOINT.replace(/\/+$/, "");
+    fetch(base + "/health", { method: "GET" })
+      .then(r => r.ok ? r.json().catch(() => ({})) : null)
+      .then(data => {
+        const dot = document.getElementById("dot");
+        const lbl = document.getElementById("statusLabel");
+        if (data && data.out_of_scope) { dot.style.background = "var(--warm)"; lbl.textContent = "out of scope"; }
+        else if (data) { dot.style.background = "var(--good)"; lbl.textContent = "ready"; }
+        else { dot.style.background = "var(--warm)"; lbl.textContent = "warming up"; }
+      })
+      .catch(() => {
+        document.getElementById("dot").style.background = "var(--bad)";
+        document.getElementById("statusLabel").textContent = "unreachable";
+      });
+  }
+  pollHealth();
+  setInterval(pollHealth, 30000);
+
+  async function fetchWithFallbacks(payload) {
+    const shapes = [
+      payload,
+      { audio: payload.audio_b64, mime: payload.mime },
+      { inputs: payload.audio_b64 },
+    ];
+    let last = null;
+    for (const body of shapes) {
+      try {
+        const r = await fetch(ENDPOINT, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        if (r.ok || r.status >= 500) return r;
+        last = "HTTP " + r.status;
+      } catch (e) { last = e.message; }
+    }
+    throw new Error(last || "all request shapes failed");
+  }
+
+  const rec = document.getElementById("rec");
+  const stop = document.getElementById("stop");
+  const recplay = document.getElementById("recplay");
+  const rectime = document.getElementById("rectime");
+  const file = document.getElementById("file");
+  const go = document.getElementById("go");
+  const out = document.getElementById("out");
+
+  rec.addEventListener("click", async () => {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    mediaRecorder = new MediaRecorder(stream);
+    chunks = [];
+    mediaRecorder.ondataavailable = (e) => chunks.push(e.data);
+    mediaRecorder.onstop = () => {
+      blob = new Blob(chunks, { type: "audio/webm" });
+      recplay.src = URL.createObjectURL(blob);
+      recplay.hidden = false;
+      go.disabled = false;
+      stream.getTracks().forEach((t) => t.stop());
+    };
+    mediaRecorder.start();
+    t0 = Date.now();
+    timer = setInterval(() => { rectime.textContent = ((Date.now()-t0)/1000).toFixed(1)+"s"; }, 100);
+    rec.disabled = true; stop.disabled = false;
+  });
+  stop.addEventListener("click", () => {
+    mediaRecorder.stop();
+    clearInterval(timer);
+    rec.disabled = false; stop.disabled = true;
+  });
+  file.addEventListener("change", () => {
+    blob = file.files[0];
+    if (blob) go.disabled = false;
+  });
+
+  let warmedUp = false;
+  go.addEventListener("click", async () => {
+    if (!blob) return;
+    go.disabled = true;
+    out.textContent = warmedUp ? "Transcribing…" : "Warming up the GPU (first request only, up to 2 min)…";
+    const buf = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    const b64 = btoa(bin);
+    try {
+      const res = await fetchWithFallbacks({ audio_b64: b64, mime: blob.type });
+      warmedUp = true;
+      const ctype = res.headers.get("content-type") || "";
+      if (!ctype.includes("json")) { out.textContent = "Backend returned non-JSON (" + ctype + ")."; return; }
+      const data = await res.json();
+      if (data && data.error === "out_of_scope") {
+        out.textContent = "Out of scope: " + (data.reason || "") + (data.see ? "\n\n" + data.see : "");
+        return;
+      }
+      if (data && data.error) { out.textContent = "Model error: " + data.error; return; }
+      out.textContent = data.text || data.transcription || data.output || JSON.stringify(data);
+    } catch (err) { out.textContent = "Error: " + err.message + ". If this is your first request, the GPU may be cold-starting. Try again in 30s."; }
+    finally { go.disabled = false; }
+  });
+</script>
+</body>
+</html>

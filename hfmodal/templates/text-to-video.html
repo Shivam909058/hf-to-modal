@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{{MODEL_NAME}} · text → video</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0d10; --panel:#14181d; --border:#262b33; --fg:#e7ecf3; --muted:#7c8694; --accent:#7c5cff; --good:#3ddad7; --warm:#ffb347; --bad:#888; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 ui-sans-serif,system-ui,sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:16px 20px; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:12px; }
+  header h1 { margin:0; font-size:15px; font-weight:600; }
+  header .meta { color:var(--muted); font-size:12px; }
+  header .status { margin-left:auto; display:flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); }
+  header .status .dot { width:8px; height:8px; border-radius:50%; background:var(--bad); transition:background .2s; }
+  main { max-width:880px; margin:0 auto; padding:24px; display:grid; gap:16px; }
+  .panel { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; }
+  textarea, input[type=number], input[type=text], select { width:100%; padding:8px 10px; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--fg); font:inherit; }
+  textarea { min-height:80px; resize:vertical; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  button { padding:10px 20px; border:0; border-radius:8px; background:var(--accent); color:white; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  button.secondary { background:transparent; border:1px solid var(--border); color:var(--fg); }
+  video { width:100%; border-radius:8px; background:#000; }
+  img.video-frame { width:100%; border-radius:8px; background:#000; display:block; }
+  .empty { color:var(--muted); padding:32px; text-align:center; border:1px dashed var(--border); border-radius:8px; }
+  .meta { color:var(--muted); font-size:12px; }
+  .out-row { display:flex; gap:8px; align-items:center; margin-top:8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>{{MODEL_NAME}}</h1>
+  <span class="meta">{{MODEL_DESCRIPTION}}</span>
+  <span class="status">
+    <span id="dot" class="dot"></span>
+    <span id="statusLabel">checking…</span>
+  </span>
+</header>
+<main>
+  <div class="panel">
+    <label>Prompt</label>
+    <textarea id="prompt">{{DEFAULT_PROMPT}}</textarea>
+    <label>Negative prompt (optional)</label>
+    <textarea id="negative" placeholder="blurry, low quality, watermark"></textarea>
+    <div class="row">
+      <div>
+        <label>Frames</label>
+        <input id="frames" type="number" value="16" min="4" max="64" />
+      </div>
+      <div>
+        <label>Steps</label>
+        <input id="steps" type="number" value="{{DEFAULT_STEPS}}" min="1" max="100" />
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>Guidance scale</label>
+        <input id="guidance" type="number" step="0.1" value="{{DEFAULT_GUIDANCE}}" />
+      </div>
+      <div>
+        <label>Seed (-1 = random)</label>
+        <input id="seed" type="number" value="-1" />
+      </div>
+    </div>
+    <button id="go" style="margin-top:14px">Generate</button>
+  </div>
+
+  <div id="outWrap">
+    <div id="empty" class="empty">Generate a video to get started.</div>
+  </div>
+  <div id="errorMsg" class="empty" hidden></div>
+</main>
+<script>
+  const ENDPOINT = "{{ENDPOINT_URL}}";
+  const go = document.getElementById("go");
+  const outWrap = document.getElementById("outWrap");
+  const errBox = document.getElementById("errorMsg");
+  let warmedUp = false;
+
+  // Health-poll the backend so the user sees a live indicator. The backend is
+  // expected to expose GET /health → {"status":"ok","ready":true,...}; older
+  // backends that don't will show as "warming up" instead of green/ready.
+  function pollHealth() {
+    const base = ENDPOINT.replace(/\/+$/, "");
+    fetch(base + "/health", { method: "GET" })
+      .then(r => r.ok ? r.json().catch(() => ({})) : null)
+      .then(data => {
+        const dot = document.getElementById("dot");
+        const lbl = document.getElementById("statusLabel");
+        if (data && data.out_of_scope) {
+          dot.style.background = "var(--warm)";
+          lbl.textContent = "out of scope";
+          go.disabled = true;
+          go.textContent = "(model not request/response)";
+          outWrap.innerHTML = '<div class="empty">' +
+            "This model can't be auto-deployed as request/response." +
+            (data.reason ? '<br><br>Reason: ' + data.reason : '') +
+            (data.see ? '<br><br><a href="' + data.see + '" target="_blank" style="color:var(--accent)">' + data.see + '</a>' : '') +
+            '</div>';
+        } else if (data) {
+          dot.style.background = "var(--good)";
+          lbl.textContent = "ready";
+        } else {
+          dot.style.background = "var(--warm)";
+          lbl.textContent = "warming up";
+        }
+      })
+      .catch(() => {
+        document.getElementById("dot").style.background = "var(--bad)";
+        document.getElementById("statusLabel").textContent = "unreachable";
+      });
+  }
+  pollHealth();
+  setInterval(pollHealth, 30000);
+
+  // Try the primary body shape, then fall back to alternates if the backend 4xxs
+  // because of unexpected keys. We don't retry on 5xx (backend's own problem).
+  async function fetchWithFallbacks(payload) {
+    const shapes = [
+      payload,
+      // alt: some backends call it "steps" / "cfg"
+      { ...payload, steps: payload.num_inference_steps, cfg: payload.guidance_scale },
+      // alt: HF inference-API shape
+      { inputs: payload.prompt, parameters: { num_frames: payload.num_frames, num_inference_steps: payload.num_inference_steps, guidance_scale: payload.guidance_scale, negative_prompt: payload.negative_prompt } },
+    ];
+    let lastError = null;
+    for (const body of shapes) {
+      try {
+        const r = await fetch(ENDPOINT, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (r.ok || r.status >= 500) return r;
+        lastError = "HTTP " + r.status;
+      } catch (e) { lastError = e.message; }
+    }
+    throw new Error(lastError || "all request shapes failed");
+  }
+
+  function renderVideo(data) {
+    // Backend may return: video_b64 (mp4/gif), video, gif_b64, frames (list of image_b64),
+    // images (list), or a base64 url-prefixed string. Handle them all.
+    const fmt = (data.format || data.mime || "mp4").toString().toLowerCase().replace("video/","").replace("image/","");
+    const single = data.video_b64 || data.video || data.gif_b64 || data.output;
+    const frames = data.frames || data.images || (Array.isArray(data) ? data : null);
+
+    outWrap.innerHTML = "";
+
+    if (single) {
+      const url = single.startsWith("data:")
+        ? single
+        : (fmt === "gif" ? "data:image/gif;base64," : "data:video/" + fmt + ";base64,") + single;
+      if (fmt === "gif") {
+        outWrap.innerHTML = '<img class="video-frame" src="' + url + '" alt="generated" />';
+      } else {
+        outWrap.innerHTML = '<video controls autoplay loop muted playsinline src="' + url + '"></video>';
+      }
+      // Download row
+      const meta = document.createElement("div");
+      meta.className = "out-row";
+      const download = document.createElement("a");
+      download.href = url;
+      download.download = "output." + fmt;
+      download.innerHTML = '<button class="secondary">⬇ Download</button>';
+      meta.appendChild(download);
+      const stats = document.createElement("span");
+      stats.className = "meta";
+      stats.textContent = (data.num_frames ? data.num_frames + " frames · " : "") +
+                          (data.width && data.height ? data.width + "×" + data.height + " · " : "") +
+                          fmt;
+      meta.appendChild(stats);
+      outWrap.appendChild(meta);
+      return;
+    }
+
+    if (frames && frames.length) {
+      // Render frames as a tiny grid + give a hint that the backend didn't
+      // assemble them into a video.
+      const grid = document.createElement("div");
+      grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:6px";
+      for (const f of frames.slice(0, 32)) {
+        const src = typeof f === "string"
+          ? (f.startsWith("data:") ? f : "data:image/png;base64," + f)
+          : null;
+        if (!src) continue;
+        const img = document.createElement("img");
+        img.src = src;
+        img.style.cssText = "width:100%;border-radius:4px;background:#000";
+        grid.appendChild(img);
+      }
+      outWrap.appendChild(grid);
+      const note = document.createElement("div");
+      note.className = "meta";
+      note.style.marginTop = "8px";
+      note.textContent = "Backend returned " + frames.length + " frames (no assembled video).";
+      outWrap.appendChild(note);
+      return;
+    }
+
+    outWrap.innerHTML = '<div class="empty">No video in response. Got: ' +
+      JSON.stringify(data).slice(0, 250) + '</div>';
+  }
+
+  go.addEventListener("click", async () => {
+    go.disabled = true;
+    errBox.hidden = true;
+    outWrap.innerHTML = '<div class="empty">' +
+      (warmedUp ? "Generating…" : "Warming up the GPU (first request only, can take up to 2 min)…") +
+      '</div>';
+
+    const payload = {
+      prompt: document.getElementById("prompt").value,
+      negative_prompt: document.getElementById("negative").value || null,
+      num_frames: +document.getElementById("frames").value,
+      num_inference_steps: +document.getElementById("steps").value,
+      guidance_scale: +document.getElementById("guidance").value,
+      seed: +document.getElementById("seed").value,
+    };
+
+    try {
+      const res = await fetchWithFallbacks(payload);
+      warmedUp = true;
+      const ctype = res.headers.get("content-type") || "";
+      if (!ctype.includes("json")) {
+        const text = await res.text();
+        outWrap.innerHTML = '<div class="empty">Backend returned non-JSON (' + ctype + ', ' + text.length + ' bytes).</div>';
+        return;
+      }
+      const data = await res.json();
+      if (data && data.error === "out_of_scope") {
+        outWrap.innerHTML = '<div class="empty">' +
+          "This model can't be auto-deployed as request/response." +
+          (data.reason ? '<br><br>Reason: ' + data.reason : '') +
+          (data.see ? '<br><br><a href="' + data.see + '" target="_blank" style="color:var(--accent)">' + data.see + '</a>' : '') +
+          '</div>';
+        return;
+      }
+      if (data && data.error) {
+        outWrap.innerHTML = "";
+        errBox.hidden = false;
+        errBox.textContent = "Model error: " + data.error +
+          (data.type ? " (" + data.type + ")" : "");
+        return;
+      }
+      renderVideo(data);
+    } catch (err) {
+      outWrap.innerHTML = '<div class="empty">Error: ' + err.message +
+        '\n\nIf this is your first request, the GPU may be cold-starting. Try again in 30s.</div>';
+    } finally {
+      go.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>

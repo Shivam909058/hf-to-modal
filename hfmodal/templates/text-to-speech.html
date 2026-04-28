@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{{MODEL_NAME}} · TTS</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0d10; --panel:#14181d; --border:#262b33; --fg:#e7ecf3; --muted:#7c8694; --accent:#7c5cff; --good:#3ddad7; --warm:#ffb347; --bad:#888; }
+  body { margin:0; font:14px/1.5 ui-sans-serif,system-ui,sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:16px 20px; border-bottom:1px solid var(--border); }
+  header h1 { margin:0; font-size:15px; }
+  main { max-width:680px; margin:0 auto; padding:24px; }
+  textarea { width:100%; min-height:140px; padding:12px; background:var(--panel); border:1px solid var(--border); border-radius:8px; color:var(--fg); font:inherit; resize:vertical; }
+  button { margin-top:12px; padding:10px 20px; border:0; border-radius:8px; background:var(--accent); color:white; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  audio { width:100%; margin-top:20px; }
+  .meta { color:var(--muted); font-size:12px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:14px 0 4px; }
+  input { width:100%; padding:8px 10px; background:var(--panel); border:1px solid var(--border); border-radius:6px; color:var(--fg); }
+</style>
+</head>
+<body>
+<header style="display:flex;align-items:center;gap:12px">
+  <h1>{{MODEL_NAME}}</h1>
+  <span class="meta">{{MODEL_DESCRIPTION}}</span>
+  <span style="margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);">
+    <span id="dot" style="width:8px;height:8px;border-radius:50%;background:var(--bad);transition:background .2s"></span>
+    <span id="statusLabel">checking…</span>
+  </span>
+</header>
+<main>
+  <label>Text</label>
+  <textarea id="text">{{DEFAULT_TEXT}}</textarea>
+  <label>Voice / speaker (optional)</label>
+  <input id="voice" placeholder="leave blank for default" />
+  <button id="go">Synthesize</button>
+  <audio id="audio" controls hidden></audio>
+  <div id="status" class="meta"></div>
+</main>
+<script>
+  const ENDPOINT = "{{ENDPOINT_URL}}";
+  const go = document.getElementById("go");
+  const audio = document.getElementById("audio");
+  const status = document.getElementById("status");
+  let warmedUp = false;
+
+  function pollHealth() {
+    const base = ENDPOINT.replace(/\/+$/, "");
+    fetch(base + "/health", { method: "GET" })
+      .then(r => r.ok ? r.json().catch(() => ({})) : null)
+      .then(data => {
+        const dot = document.getElementById("dot");
+        const lbl = document.getElementById("statusLabel");
+        if (data && data.out_of_scope) { dot.style.background = "var(--warm)"; lbl.textContent = "out of scope"; go.disabled = true; }
+        else if (data) { dot.style.background = "var(--good)"; lbl.textContent = "ready"; }
+        else { dot.style.background = "var(--warm)"; lbl.textContent = "warming up"; }
+      })
+      .catch(() => {
+        document.getElementById("dot").style.background = "var(--bad)";
+        document.getElementById("statusLabel").textContent = "unreachable";
+      });
+  }
+  pollHealth();
+  setInterval(pollHealth, 30000);
+
+  async function fetchWithFallbacks(payload) {
+    const shapes = [
+      payload,
+      { inputs: payload.text, parameters: { voice: payload.voice } },
+    ];
+    let last = null;
+    for (const body of shapes) {
+      try {
+        const r = await fetch(ENDPOINT, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        if (r.ok || r.status >= 500) return r;
+        last = "HTTP " + r.status;
+      } catch (e) { last = e.message; }
+    }
+    throw new Error(last || "all request shapes failed");
+  }
+
+  go.addEventListener("click", async () => {
+    go.disabled = true;
+    status.textContent = warmedUp ? "Synthesizing…" : "Warming up the GPU (first request only, up to 2 min)…";
+    audio.hidden = true;
+    try {
+      const res = await fetchWithFallbacks({
+        text: document.getElementById("text").value,
+        voice: document.getElementById("voice").value || null,
+      });
+      warmedUp = true;
+      const ctype = res.headers.get("content-type") || "";
+      if (!ctype.includes("json")) { status.textContent = "Backend returned non-JSON (" + ctype + ")."; return; }
+      const data = await res.json();
+      if (data && data.error === "out_of_scope") {
+        status.innerHTML = "Out of scope: " + (data.reason || "") +
+          (data.see ? ' — <a href="' + data.see + '" target="_blank" style="color:var(--accent)">' + data.see + '</a>' : "");
+        return;
+      }
+      if (data && data.error) { status.textContent = "Model error: " + data.error; return; }
+      const b64 = data.audio_b64 || data.audio || data.output;
+      if (!b64) { status.textContent = "No audio returned: " + JSON.stringify(data).slice(0,200); return; }
+      const fmt = (data.format || "wav").toLowerCase();
+      audio.src = b64.startsWith("data:") ? b64 : "data:audio/" + fmt + ";base64," + b64;
+      audio.hidden = false;
+      status.textContent = "";
+    } catch (err) { status.textContent = "Error: " + err.message + ". If this is your first request, the GPU may be cold-starting. Try again in 30s."; }
+    finally { go.disabled = false; }
+  });
+</script>
+</body>
+</html>
